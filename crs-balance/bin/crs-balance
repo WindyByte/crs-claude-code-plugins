@@ -325,13 +325,33 @@ function rgb(text, c) {
   return `\x1b[38;2;${c.r};${c.g};${c.b}m${text}${ANSI.reset}`;
 }
 
-// 多段霓虹调色板:电青 → 紫电 → 品红 → 绯红
+// 六段霓虹调色板:春青 → 电青 → 电蓝 → 电紫 → 霓粉 → 警示绯
 const PALETTE_STOPS = [
-  { t: 0.00, r:   0, g: 229, b: 255 }, // electric cyan
-  { t: 0.33, r: 132, g:  90, b: 255 }, // electric purple
-  { t: 0.66, r: 255, g:  80, b: 180 }, // magenta
-  { t: 1.00, r: 255, g:  40, b:  80 }  // crimson
+  { t: 0.00, r:   0, g: 255, b: 210 }, // spring aqua
+  { t: 0.18, r:   0, g: 200, b: 255 }, // electric cyan
+  { t: 0.38, r:  80, g: 100, b: 255 }, // electric indigo
+  { t: 0.58, r: 200, g:  70, b: 255 }, // electric violet
+  { t: 0.78, r: 255, g:  60, b: 170 }, // neon magenta
+  { t: 1.00, r: 255, g:  40, b:  70 }  // crimson alert
 ];
+
+// 头部高光:朝白拉亮,做出"彗尾尖端"质感
+function brightenRgb(c, amt) {
+  return {
+    r: Math.min(255, Math.round(c.r + (255 - c.r) * amt)),
+    g: Math.min(255, Math.round(c.g + (255 - c.g) * amt)),
+    b: Math.min(255, Math.round(c.b + (255 - c.b) * amt))
+  };
+}
+
+// 余晖:头部之后第一格的暗化回响
+function dimRgbColor(c, factor) {
+  return {
+    r: Math.round(c.r * factor),
+    g: Math.round(c.g * factor),
+    b: Math.round(c.b * factor)
+  };
+}
 
 function paletteRgb(t) {
   const k = Math.max(0, Math.min(1, t));
@@ -400,19 +420,27 @@ const BAR_REST_GLYPH = "·";
 const REST_COLOR_256 = "\x1b[38;5;60m"; // 冷紫调,呼应霓虹底色
 const BOLD = "\x1b[1m";
 
-// 渲染一格,按位置 t∈[0,1] 从调色板取色
+// 渲染一格,按位置 t∈[0,1] 从调色板取色;isHead 时朝白拉亮 + 加粗,做出彗尾尖端
 function paintCell(glyph, posT, valueT, opts) {
   if (process.env.CRS_NO_COLOR) return glyph;
+  const isHead = !!(opts && opts.isHead);
   if (opts && opts.isMine) {
-    // mine: 加粗 + bright cyan,在霓虹背景里跳出
-    return supportsTruecolor()
-      ? `${BOLD}\x1b[38;2;180;255;255m${glyph}${ANSI.reset}`
-      : `${BOLD}\x1b[96m${glyph}${ANSI.reset}`;
+    // mine: 加粗 + bright cyan,在霓虹背景里跳出;head 时再拉到近白
+    if (supportsTruecolor()) {
+      const tint = isHead ? "220;255;255" : "180;255;255";
+      return `${BOLD}\x1b[38;2;${tint}m${glyph}${ANSI.reset}`;
+    }
+    return `${BOLD}\x1b[${isHead ? 97 : 96}m${glyph}${ANSI.reset}`;
   }
-  // others: 逐 cell 按位置染色
-  return supportsTruecolor()
-    ? rgb(glyph, paletteRgb(posT))
-    : color(glyph, fallbackColorCode(valueT * 100));
+  if (supportsTruecolor()) {
+    const base = paletteRgb(posT);
+    if (isHead) {
+      const tip = brightenRgb(base, 0.55);
+      return `${BOLD}\x1b[38;2;${tip.r};${tip.g};${tip.b}m${glyph}${ANSI.reset}`;
+    }
+    return rgb(glyph, base);
+  }
+  return color(glyph, fallbackColorCode(valueT * 100));
 }
 
 function compactUsageBar(value, mineValue) {
@@ -443,33 +471,54 @@ function compactUsageBar(value, mineValue) {
 
   const cellMax = Math.max(1, BAR_CELLS - 1);
   const effectiveMineFullCells = Math.min(mineCells, usedFullCells);
+  const hasPartial = partialIdx > 0;
+  // 头部高光位置:partial 存在时落在 partial 上,否则落在最后一格 full
+  const headFullIdx = hasPartial ? -1 : usedFullCells - 1;
 
   let bar = "";
   // mine 段:整 cell,bright cyan + bold
   for (let i = 0; i < effectiveMineFullCells; i++) {
-    bar += paintCell("█", i / cellMax, used / 100, { isMine: true });
+    bar += paintCell("█", i / cellMax, used / 100, {
+      isMine: true,
+      isHead: i === headFullIdx
+    });
   }
   // others 段:整 cell,按位置渐变染色
   for (let i = effectiveMineFullCells; i < usedFullCells; i++) {
-    bar += paintCell("█", i / cellMax, used / 100, { isMine: false });
+    bar += paintCell("█", i / cellMax, used / 100, {
+      isMine: false,
+      isHead: i === headFullIdx
+    });
   }
-  // partial 段:用 cell 末端的位置取色
-  if (partialIdx > 0) {
+  // partial 段:用 cell 末端的位置取色,作为彗尾尖端
+  if (hasPartial) {
     const isMine = effectiveMineFullCells > usedFullCells;
     bar += paintCell(
       PARTIAL_FILLS[partialIdx],
       usedFullCells / cellMax,
       used / 100,
-      { isMine }
+      { isMine, isHead: true }
     );
   }
 
-  const consumed = usedFullCells + (partialIdx > 0 ? 1 : 0);
+  const consumed = usedFullCells + (hasPartial ? 1 : 0);
   const restCells = Math.max(0, BAR_CELLS - consumed);
-  const restPlain = BAR_REST_GLYPH.repeat(restCells);
-  const restBar = process.env.CRS_NO_COLOR
-    ? restPlain
-    : `${ANSI.dim}${REST_COLOR_256}${restPlain}${ANSI.reset}`;
+  let restBar;
+  if (process.env.CRS_NO_COLOR) {
+    restBar = BAR_REST_GLYPH.repeat(restCells);
+  } else if (consumed > 0 && restCells > 0 && supportsTruecolor()) {
+    // 余晖:紧邻头部的第一格用头部色的 0.42 暗化版本回响一次
+    const echoT = (consumed - 1) / cellMax;
+    const echo = dimRgbColor(paletteRgb(echoT), 0.42);
+    const echoCell = `\x1b[38;2;${echo.r};${echo.g};${echo.b}m${BAR_REST_GLYPH}${ANSI.reset}`;
+    const tailCount = restCells - 1;
+    const tail = tailCount > 0
+      ? `${ANSI.dim}${REST_COLOR_256}${BAR_REST_GLYPH.repeat(tailCount)}${ANSI.reset}`
+      : "";
+    restBar = `${echoCell}${tail}`;
+  } else {
+    restBar = `${ANSI.dim}${REST_COLOR_256}${BAR_REST_GLYPH.repeat(restCells)}${ANSI.reset}`;
+  }
 
   // 百分比文字:取 fill 末端位置的调色板色,与 bar 共振
   const headT = consumed > 0 ? (consumed - 1) / cellMax : 0;
